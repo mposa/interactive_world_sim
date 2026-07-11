@@ -2,7 +2,10 @@ from typing import Optional
 
 import torch
 
-from interactive_world_sim.algorithms.latent_dynamics import LatentWorldModel
+from interactive_world_sim.algorithms.latent_dynamics import (
+    ComplementarityWorldModel,
+    LatentWorldModel,
+)
 from interactive_world_sim.datasets.latent_dynamics import (
     RealAlohaDataset,
     SimAlohaDataset,
@@ -16,6 +19,7 @@ class LatentDynExperiment(BaseLightningExperiment):
 
     compatible_algorithms = dict(
         latent_world_model=LatentWorldModel,
+        complementarity_world_model=ComplementarityWorldModel,
     )
 
     compatible_datasets = dict(

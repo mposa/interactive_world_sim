@@ -75,6 +75,7 @@ class BaseExperiment(ABC):
                 self.root_cfg.algorithm.ckpt_path,
                 cfg=self.root_cfg.algorithm,
                 map_location="cuda:0",
+                weights_only=False,
             )
         else:
             return self.compatible_algorithms[algo_name](self.root_cfg.algorithm)
@@ -252,7 +253,7 @@ class BaseLightningExperiment(BaseExperiment):
 
         trainer = pl.Trainer(
             accelerator="auto",
-            logger=self.logger,
+            logger=self.logger if self.logger else False,
             devices=self.cfg.num_devices,
             num_nodes=self.cfg.num_nodes,
             strategy=(
@@ -285,7 +286,7 @@ class BaseLightningExperiment(BaseExperiment):
 
         trainer = pl.Trainer(
             accelerator="auto",
-            logger=self.logger,
+            logger=self.logger if self.logger else False,
             devices=self.cfg.num_devices,
             num_nodes=self.cfg.num_nodes,
             strategy=(
