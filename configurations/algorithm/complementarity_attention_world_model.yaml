@@ -18,7 +18,7 @@ dynamics:
   is_causal: True
   time_emb_type: rotary
   alpha: 0.01
-  basis_scale: 0.1
+  basis_scale: 5.0
   q_init_bias: -0.01
   predict_delta: True
   clean_noise_level: ${algorithm.diffusion.stabilization_level}
@@ -26,6 +26,6 @@ dynamics:
 
 complementarity:
   dynamics_weight: 1.0
-  complementarity_weight: 0.1
-  violation_weight: 0.1
+  complementarity_weight: 0.001
+  violation_weight: 0.001
   active_epsilon: 1e-6
