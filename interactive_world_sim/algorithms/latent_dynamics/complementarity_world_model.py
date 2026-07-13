@@ -35,15 +35,26 @@ class ComplementarityWorldModel(LatentWorldModel):
         comp_cfg = cfg.get("complementarity", {})
         self.lcp_epsilon = float(comp_cfg.get("epsilon", 1e-2))
         self.lcp_gamma = float(comp_cfg.get("gamma", cfg.dynamics.alpha))
-        self.violation_weight = float(comp_cfg.get("violation_weight", 1.0))
+        self.dynamics_weight = float(comp_cfg.get("dynamics_weight", 1.0))
+        self.complementarity_weight = float(
+            comp_cfg.get(
+                "complementarity_weight",
+                comp_cfg.get("violation_weight", 1.0),
+            )
+        )
         self.qp_max_iter = int(comp_cfg.get("qp_max_iter", 50))
         self.qp_tol = float(comp_cfg.get("qp_tol", 1e-5))
         self.qp_power_iter = int(comp_cfg.get("qp_power_iter", 5))
         self.log_qp_kkt = bool(comp_cfg.get("log_qp_kkt", True))
+        self.active_epsilon = float(comp_cfg.get("active_epsilon", 1e-6))
         if self.lcp_epsilon <= 0:
             raise ValueError("complementarity.epsilon must be positive")
         if self.lcp_gamma <= 0:
             raise ValueError("complementarity.gamma must be positive")
+        if self.dynamics_weight <= 0:
+            raise ValueError("complementarity.dynamics_weight must be positive")
+        if self.complementarity_weight <= 0:
+            raise ValueError("complementarity.complementarity_weight must be positive")
 
     def _build_model(self) -> None:
         self.decoder: CMDecoder = CMDecoder(
@@ -159,14 +170,22 @@ class ComplementarityWorldModel(LatentWorldModel):
             device=target.device,
             dtype=target.dtype,
         )
-        hessian[:, :n_lambda, :n_lambda] = gtg + mtm / eps_gamma
+        hessian[:, :n_lambda, :n_lambda] = (
+            self.dynamics_weight * gtg
+            + self.complementarity_weight * mtm / eps_gamma
+        )
         cross = eye / self.lcp_epsilon - m_matrix.transpose(1, 2) / eps_gamma
-        hessian[:, :n_lambda, n_lambda:] = cross
-        hessian[:, n_lambda:, :n_lambda] = cross.transpose(1, 2)
-        hessian[:, n_lambda:, n_lambda:] = eye / eps_gamma
+        hessian[:, :n_lambda, n_lambda:] = self.complementarity_weight * cross
+        hessian[:, n_lambda:, :n_lambda] = (
+            self.complementarity_weight * cross.transpose(1, 2)
+        )
+        hessian[:, n_lambda:, n_lambda:] = self.complementarity_weight * eye / eps_gamma
 
-        linear_lambda = gtr + mtq / eps_gamma
-        linear_psi = -q_vector / eps_gamma
+        linear_lambda = (
+            self.dynamics_weight * gtr
+            + self.complementarity_weight * mtq / eps_gamma
+        )
+        linear_psi = -self.complementarity_weight * q_vector / eps_gamma
         linear = torch.cat([linear_lambda, linear_psi], dim=-1)
         return hessian, linear
 
@@ -259,11 +278,13 @@ class ComplementarityWorldModel(LatentWorldModel):
             z = self.encoder_forward(xs)
         z = rearrange(z, "(b t) c h w -> b t c h w", b=obs.shape[0])
 
-        z_curr = z[:, :-1].reshape(-1, *z.shape[2:])
         z_next = z[:, 1:].reshape(-1, *z.shape[2:])
-        action_curr = action[:, 1:].reshape(-1, action.shape[-1])
-
-        output = self.dynamics(z_curr, action_curr)
+        if getattr(self.dynamics, "supports_sequence", False):
+            output = self.dynamics(z[:, :-1], action[:, 1:])
+        else:
+            z_curr = z[:, :-1].reshape(-1, *z.shape[2:])
+            action_curr = action[:, 1:].reshape(-1, action.shape[-1])
+            output = self.dynamics(z_curr, action_curr)
         with torch.no_grad():
             detached_output = self._detach_dynamics_output(output)
             hessian, linear = self._build_violation_qp(detached_output, z_next)
@@ -292,20 +313,42 @@ class ComplementarityWorldModel(LatentWorldModel):
         )
         dyn_loss = dyn_loss_per.mean()
         comp_loss = (comp_dot_per + comp_res_per).mean()
-        loss = dyn_loss + self.violation_weight * comp_loss
+        loss = self.dynamics_weight * dyn_loss + self.complementarity_weight * comp_loss
+
+        base_dyn_loss = 0.5 * (output.base_next - z_next).flatten(1).pow(2).mean()
+        correction = pred_next - output.base_next
+        correction_norm = correction.flatten(1).norm(dim=-1).mean()
+        target_delta_norm = (z_next - output.base_next).flatten(1).norm(dim=-1).mean()
+        lambda_active_frac = (lambda_var.detach() > self.active_epsilon).float().mean()
 
         output_dict = {
             "loss": loss,
             "dyn_loss": dyn_loss.detach(),
             "comp_loss": comp_loss.detach(),
+            "base_dyn_loss": base_dyn_loss.detach(),
             "lambda_mean": lambda_var.detach().mean(),
+            "lambda_max": lambda_var.detach().max(),
+            "lambda_active_frac": lambda_active_frac,
             "psi_mean": psi_var.detach().mean(),
+            "q_mean": output.q_vector.detach().mean(),
+            "q_min": output.q_vector.detach().min(),
+            "q_max": output.q_vector.detach().max(),
+            "correction_norm": correction_norm.detach(),
+            "target_delta_norm": target_delta_norm.detach(),
         }
         self.log("training/loss", loss)
         self.log("training/dyn_loss", dyn_loss)
         self.log("training/comp_loss", comp_loss)
+        self.log("training/base_dyn_loss", base_dyn_loss)
         self.log("training/lambda_mean", output_dict["lambda_mean"])
+        self.log("training/lambda_max", output_dict["lambda_max"])
+        self.log("training/lambda_active_frac", output_dict["lambda_active_frac"])
         self.log("training/psi_mean", output_dict["psi_mean"])
+        self.log("training/q_mean", output_dict["q_mean"])
+        self.log("training/q_min", output_dict["q_min"])
+        self.log("training/q_max", output_dict["q_max"])
+        self.log("training/correction_norm", output_dict["correction_norm"])
+        self.log("training/target_delta_norm", output_dict["target_delta_norm"])
 
         if self.log_qp_kkt and batch_idx % 100 == 0:
             with torch.no_grad():

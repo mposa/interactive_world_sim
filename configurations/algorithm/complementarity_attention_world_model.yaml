@@ -1,0 +1,31 @@
+defaults:
+  - complementarity_world_model
+
+dynamics:
+  _target_: interactive_world_sim.algorithms.latent_dynamics.models.complementarity_cm_latent_dynamics.ComplementarityCMLatentDynamics
+  action_dim: ${algorithm.action_dim}
+  latent_dim: ${algorithm.num_latent_channel}
+  n_lambda: 16
+  dim: 64
+  action_emb_dim: 512
+  resnet_block_groups: 8
+  dim_mults: [1, 2]
+  attn_dim_head: 128
+  attn_heads: 4
+  use_linear_attn: True
+  use_init_temporal_attn: True
+  init_kernel_size: 5
+  is_causal: True
+  time_emb_type: rotary
+  alpha: 0.01
+  basis_scale: 0.1
+  q_init_bias: -0.01
+  predict_delta: True
+  clean_noise_level: ${algorithm.diffusion.stabilization_level}
+  dtype: ${algorithm.dtype}
+
+complementarity:
+  dynamics_weight: 1.0
+  complementarity_weight: 0.1
+  violation_weight: 0.1
+  active_epsilon: 1e-6

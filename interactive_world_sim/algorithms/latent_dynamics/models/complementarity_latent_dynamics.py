@@ -25,6 +25,7 @@ class ComplementarityLatentDynamics(nn.Module):
         hidden_dim: int = 64,
         alpha: float = 1e-2,
         basis_scale: float = 0.1,
+        q_init_bias: float = 0.0,
         predict_delta: bool = True,
         dtype: torch.dtype = torch.float32,
         **_: Any,
@@ -35,6 +36,7 @@ class ComplementarityLatentDynamics(nn.Module):
         self.n_lambda = n_lambda
         self.alpha = alpha
         self.basis_scale = basis_scale
+        self.q_init_bias = q_init_bias
         self.predict_delta = predict_delta
 
         in_channels = latent_dim + action_dim
@@ -69,6 +71,8 @@ class ComplementarityLatentDynamics(nn.Module):
         nn.init.zeros_(self.basis_head.bias)
         nn.init.zeros_(self.global_head[-1].weight)
         nn.init.zeros_(self.global_head[-1].bias)
+        with torch.no_grad():
+            self.global_head[-1].bias[-n_lambda:].fill_(q_init_bias)
 
     def forward(
         self,

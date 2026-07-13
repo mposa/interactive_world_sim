@@ -13,13 +13,17 @@ dynamics:
   hidden_dim: 64
   alpha: 0.01
   basis_scale: 0.1
+  q_init_bias: 0.0
   predict_delta: True
   dtype: ${algorithm.dtype}
 
 complementarity:
   epsilon: 0.01
   gamma: 0.01
+  dynamics_weight: 1.0
+  complementarity_weight: 1.0
   violation_weight: 1.0
+  active_epsilon: 1e-6
   qp_max_iter: 50
   qp_tol: 1e-5
   qp_power_iter: 5

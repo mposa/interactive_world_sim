@@ -20,6 +20,7 @@ class LatentDynExperiment(BaseLightningExperiment):
     compatible_algorithms = dict(
         latent_world_model=LatentWorldModel,
         complementarity_world_model=ComplementarityWorldModel,
+        complementarity_attention_world_model=ComplementarityWorldModel,
     )
 
     compatible_datasets = dict(
