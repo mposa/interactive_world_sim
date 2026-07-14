@@ -23,7 +23,12 @@ complementarity:
   dynamics_weight: 1.0
   complementarity_weight: 1.0
   violation_weight: 1.0
+  final_complementarity_weight: 1.0
+  complementarity_warmup_steps: 0
+  complementarity_ramp_steps: 0
   active_epsilon: 1e-6
+  q_activity_weight: 0.0
+  q_activity_margin: 0.0
   qp_max_iter: 50
   qp_tol: 1e-5
   qp_power_iter: 5

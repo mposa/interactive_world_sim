@@ -36,17 +36,32 @@ class ComplementarityWorldModel(LatentWorldModel):
         self.lcp_epsilon = float(comp_cfg.get("epsilon", 1e-2))
         self.lcp_gamma = float(comp_cfg.get("gamma", cfg.dynamics.alpha))
         self.dynamics_weight = float(comp_cfg.get("dynamics_weight", 1.0))
-        self.complementarity_weight = float(
+        self.base_complementarity_weight = float(
             comp_cfg.get(
                 "complementarity_weight",
                 comp_cfg.get("violation_weight", 1.0),
             )
+        )
+        self.complementarity_weight = self.base_complementarity_weight
+        self.final_complementarity_weight = float(
+            comp_cfg.get(
+                "final_complementarity_weight",
+                self.base_complementarity_weight,
+            )
+        )
+        self.complementarity_warmup_steps = int(
+            comp_cfg.get("complementarity_warmup_steps", 0)
+        )
+        self.complementarity_ramp_steps = int(
+            comp_cfg.get("complementarity_ramp_steps", 0)
         )
         self.qp_max_iter = int(comp_cfg.get("qp_max_iter", 50))
         self.qp_tol = float(comp_cfg.get("qp_tol", 1e-5))
         self.qp_power_iter = int(comp_cfg.get("qp_power_iter", 5))
         self.log_qp_kkt = bool(comp_cfg.get("log_qp_kkt", True))
         self.active_epsilon = float(comp_cfg.get("active_epsilon", 1e-6))
+        self.q_activity_weight = float(comp_cfg.get("q_activity_weight", 0.0))
+        self.q_activity_margin = float(comp_cfg.get("q_activity_margin", 0.0))
         if self.lcp_epsilon <= 0:
             raise ValueError("complementarity.epsilon must be positive")
         if self.lcp_gamma <= 0:
@@ -55,6 +70,39 @@ class ComplementarityWorldModel(LatentWorldModel):
             raise ValueError("complementarity.dynamics_weight must be positive")
         if self.complementarity_weight <= 0:
             raise ValueError("complementarity.complementarity_weight must be positive")
+        if self.final_complementarity_weight <= 0:
+            raise ValueError(
+                "complementarity.final_complementarity_weight must be positive"
+            )
+        if self.complementarity_warmup_steps < 0:
+            raise ValueError(
+                "complementarity.complementarity_warmup_steps must be non-negative"
+            )
+        if self.complementarity_ramp_steps < 0:
+            raise ValueError(
+                "complementarity.complementarity_ramp_steps must be non-negative"
+            )
+        if self.q_activity_weight < 0:
+            raise ValueError("complementarity.q_activity_weight must be non-negative")
+        if self.q_activity_margin < 0:
+            raise ValueError("complementarity.q_activity_margin must be non-negative")
+
+    def _effective_complementarity_weight(self) -> float:
+        if self.complementarity_ramp_steps == 0:
+            return self.final_complementarity_weight
+        step = int(getattr(self, "global_step", 0))
+        if step <= self.complementarity_warmup_steps:
+            return self.base_complementarity_weight
+        ramp_step = min(
+            step - self.complementarity_warmup_steps,
+            self.complementarity_ramp_steps,
+        )
+        ramp_frac = ramp_step / float(self.complementarity_ramp_steps)
+        return (
+            self.base_complementarity_weight
+            + ramp_frac
+            * (self.final_complementarity_weight - self.base_complementarity_weight)
+        )
 
     def _build_model(self) -> None:
         self.decoder: CMDecoder = CMDecoder(
@@ -154,6 +202,7 @@ class ComplementarityWorldModel(LatentWorldModel):
 
         dyn_scale = 1.0 / float(residual.shape[-1])
         eps_gamma = self.lcp_epsilon * self.lcp_gamma
+        complementarity_weight = self._effective_complementarity_weight()
         gtg = torch.bmm(basis_matrix.transpose(1, 2), basis_matrix) * dyn_scale
         gtr = (
             torch.bmm(basis_matrix.transpose(1, 2), residual.unsqueeze(-1))
@@ -172,20 +221,20 @@ class ComplementarityWorldModel(LatentWorldModel):
         )
         hessian[:, :n_lambda, :n_lambda] = (
             self.dynamics_weight * gtg
-            + self.complementarity_weight * mtm / eps_gamma
+            + complementarity_weight * mtm / eps_gamma
         )
         cross = eye / self.lcp_epsilon - m_matrix.transpose(1, 2) / eps_gamma
-        hessian[:, :n_lambda, n_lambda:] = self.complementarity_weight * cross
+        hessian[:, :n_lambda, n_lambda:] = complementarity_weight * cross
         hessian[:, n_lambda:, :n_lambda] = (
-            self.complementarity_weight * cross.transpose(1, 2)
+            complementarity_weight * cross.transpose(1, 2)
         )
-        hessian[:, n_lambda:, n_lambda:] = self.complementarity_weight * eye / eps_gamma
+        hessian[:, n_lambda:, n_lambda:] = complementarity_weight * eye / eps_gamma
 
         linear_lambda = (
             self.dynamics_weight * gtr
-            + self.complementarity_weight * mtq / eps_gamma
+            + complementarity_weight * mtq / eps_gamma
         )
-        linear_psi = -self.complementarity_weight * q_vector / eps_gamma
+        linear_psi = -complementarity_weight * q_vector / eps_gamma
         linear = torch.cat([linear_lambda, linear_psi], dim=-1)
         return hessian, linear
 
@@ -266,6 +315,35 @@ class ComplementarityWorldModel(LatentWorldModel):
         if batch["obs"][self.obs_keys[0]].shape[0] == 0:
             return None
 
+        output_dict = self._compute_violation_loss(batch)
+        self._log_violation_loss(output_dict, "training")
+
+        if self.log_qp_kkt and batch_idx % 100 == 0:
+            kkt = output_dict["kkt"]
+            self.log("training/qp_primal_min", kkt["primal_min"].mean())
+            self.log("training/qp_dual_min", kkt["dual_min"].mean())
+            self.log(
+                "training/qp_complementarity",
+                kkt["complementarity"].mean(),
+            )
+
+        return {
+            "loss": output_dict["loss"],
+            "dyn_loss": output_dict["dyn_loss"].detach(),
+            "comp_loss": output_dict["comp_loss"].detach(),
+            "base_dyn_loss": output_dict["base_dyn_loss"].detach(),
+            "lambda_mean": output_dict["lambda_mean"],
+            "lambda_max": output_dict["lambda_max"],
+            "lambda_active_frac": output_dict["lambda_active_frac"],
+            "psi_mean": output_dict["psi_mean"],
+            "q_mean": output_dict["q_mean"],
+            "q_min": output_dict["q_min"],
+            "q_max": output_dict["q_max"],
+            "correction_norm": output_dict["correction_norm"],
+            "target_delta_norm": output_dict["target_delta_norm"],
+        }
+
+    def _compute_violation_loss(self, batch: dict) -> dict[str, Any]:
         obs_ls = [self.normalizer[k].normalize(batch["obs"][k]) for k in self.obs_keys]
         obs = torch.cat(obs_ls, dim=2).float()
         action = self.normalizer["action"].normalize(batch["action"]).float()
@@ -281,6 +359,7 @@ class ComplementarityWorldModel(LatentWorldModel):
         z_next = z[:, 1:].reshape(-1, *z.shape[2:])
         if getattr(self.dynamics, "supports_sequence", False):
             output = self.dynamics(z[:, :-1], action[:, 1:])
+            z_curr = z[:, :-1].reshape(-1, *z.shape[2:])
         else:
             z_curr = z[:, :-1].reshape(-1, *z.shape[2:])
             action_curr = action[:, 1:].reshape(-1, action.shape[-1])
@@ -313,19 +392,38 @@ class ComplementarityWorldModel(LatentWorldModel):
         )
         dyn_loss = dyn_loss_per.mean()
         comp_loss = (comp_dot_per + comp_res_per).mean()
-        loss = self.dynamics_weight * dyn_loss + self.complementarity_weight * comp_loss
+        complementarity_weight = self._effective_complementarity_weight()
+        q_activity_loss = F.relu(output.q_vector + self.q_activity_margin).pow(2).mean()
+        loss = (
+            self.dynamics_weight * dyn_loss
+            + complementarity_weight * comp_loss
+            + self.q_activity_weight * q_activity_loss
+        )
 
         base_dyn_loss = 0.5 * (output.base_next - z_next).flatten(1).pow(2).mean()
         correction = pred_next - output.base_next
+        base_delta = output.base_next - z_curr
+        pred_delta = pred_next - z_curr
+        target_delta = z_next - z_curr
         correction_norm = correction.flatten(1).norm(dim=-1).mean()
-        target_delta_norm = (z_next - output.base_next).flatten(1).norm(dim=-1).mean()
+        base_delta_norm = base_delta.flatten(1).norm(dim=-1).mean()
+        pred_delta_norm = pred_delta.flatten(1).norm(dim=-1).mean()
+        target_delta_norm = target_delta.flatten(1).norm(dim=-1).mean()
+        target_residual_norm = (z_next - output.base_next).flatten(1).norm(dim=-1).mean()
+        correction_to_base_delta = correction_norm / base_delta_norm.clamp_min(1e-8)
+        correction_to_target_delta = correction_norm / target_delta_norm.clamp_min(1e-8)
+        pred_to_target_delta = pred_delta_norm / target_delta_norm.clamp_min(1e-8)
         lambda_active_frac = (lambda_var.detach() > self.active_epsilon).float().mean()
 
-        output_dict = {
+        with torch.no_grad():
+            kkt = nonnegative_qp_kkt_residuals(hessian, linear, solution)
+
+        return {
             "loss": loss,
-            "dyn_loss": dyn_loss.detach(),
-            "comp_loss": comp_loss.detach(),
-            "base_dyn_loss": base_dyn_loss.detach(),
+            "dyn_loss": dyn_loss,
+            "comp_loss": comp_loss,
+            "q_activity_loss": q_activity_loss.detach(),
+            "base_dyn_loss": base_dyn_loss,
             "lambda_mean": lambda_var.detach().mean(),
             "lambda_max": lambda_var.detach().max(),
             "lambda_active_frac": lambda_active_frac,
@@ -334,33 +432,78 @@ class ComplementarityWorldModel(LatentWorldModel):
             "q_min": output.q_vector.detach().min(),
             "q_max": output.q_vector.detach().max(),
             "correction_norm": correction_norm.detach(),
+            "base_delta_norm": base_delta_norm.detach(),
+            "pred_delta_norm": pred_delta_norm.detach(),
             "target_delta_norm": target_delta_norm.detach(),
+            "target_residual_norm": target_residual_norm.detach(),
+            "correction_to_base_delta": correction_to_base_delta.detach(),
+            "correction_to_target_delta": correction_to_target_delta.detach(),
+            "pred_to_target_delta": pred_to_target_delta.detach(),
+            "effective_complementarity_weight": torch.as_tensor(
+                complementarity_weight,
+                device=z_next.device,
+                dtype=z_next.dtype,
+            ),
+            "kkt": kkt,
         }
-        self.log("training/loss", loss)
-        self.log("training/dyn_loss", dyn_loss)
-        self.log("training/comp_loss", comp_loss)
-        self.log("training/base_dyn_loss", base_dyn_loss)
-        self.log("training/lambda_mean", output_dict["lambda_mean"])
-        self.log("training/lambda_max", output_dict["lambda_max"])
-        self.log("training/lambda_active_frac", output_dict["lambda_active_frac"])
-        self.log("training/psi_mean", output_dict["psi_mean"])
-        self.log("training/q_mean", output_dict["q_mean"])
-        self.log("training/q_min", output_dict["q_min"])
-        self.log("training/q_max", output_dict["q_max"])
-        self.log("training/correction_norm", output_dict["correction_norm"])
-        self.log("training/target_delta_norm", output_dict["target_delta_norm"])
 
-        if self.log_qp_kkt and batch_idx % 100 == 0:
+    def _log_violation_loss(self, output_dict: dict[str, Any], namespace: str) -> None:
+        self.log(f"{namespace}/loss", output_dict["loss"])
+        self.log(f"{namespace}/dyn_loss", output_dict["dyn_loss"])
+        self.log(f"{namespace}/comp_loss", output_dict["comp_loss"])
+        self.log(f"{namespace}/q_activity_loss", output_dict["q_activity_loss"])
+        self.log(f"{namespace}/base_dyn_loss", output_dict["base_dyn_loss"])
+        self.log(f"{namespace}/lambda_mean", output_dict["lambda_mean"])
+        self.log(f"{namespace}/lambda_max", output_dict["lambda_max"])
+        self.log(f"{namespace}/lambda_active_frac", output_dict["lambda_active_frac"])
+        self.log(f"{namespace}/psi_mean", output_dict["psi_mean"])
+        self.log(f"{namespace}/q_mean", output_dict["q_mean"])
+        self.log(f"{namespace}/q_min", output_dict["q_min"])
+        self.log(f"{namespace}/q_max", output_dict["q_max"])
+        self.log(f"{namespace}/correction_norm", output_dict["correction_norm"])
+        self.log(f"{namespace}/base_delta_norm", output_dict["base_delta_norm"])
+        self.log(f"{namespace}/pred_delta_norm", output_dict["pred_delta_norm"])
+        self.log(f"{namespace}/target_delta_norm", output_dict["target_delta_norm"])
+        self.log(f"{namespace}/target_residual_norm", output_dict["target_residual_norm"])
+        self.log(
+            f"{namespace}/correction_to_base_delta",
+            output_dict["correction_to_base_delta"],
+        )
+        self.log(
+            f"{namespace}/correction_to_target_delta",
+            output_dict["correction_to_target_delta"],
+        )
+        self.log(f"{namespace}/pred_to_target_delta", output_dict["pred_to_target_delta"])
+        self.log(
+            f"{namespace}/effective_complementarity_weight",
+            output_dict["effective_complementarity_weight"],
+        )
+
+    def validation_step(
+        self, batch: dict, batch_idx: int, namespace: str = "validation"
+    ) -> STEP_OUTPUT:
+        if self.training_stage == 2 and batch["obs"][self.obs_keys[0]].shape[0] > 0:
             with torch.no_grad():
-                kkt = nonnegative_qp_kkt_residuals(hessian, linear, solution)
-                self.log("training/qp_primal_min", kkt["primal_min"].mean())
-                self.log("training/qp_dual_min", kkt["dual_min"].mean())
+                output_dict = self._compute_violation_loss(batch)
+                self._log_violation_loss(
+                    output_dict,
+                    f"{namespace}/teacher_forced",
+                )
+                kkt = output_dict["kkt"]
                 self.log(
-                    "training/qp_complementarity",
+                    f"{namespace}/teacher_forced_qp_primal_min",
+                    kkt["primal_min"].mean(),
+                )
+                self.log(
+                    f"{namespace}/teacher_forced_qp_dual_min",
+                    kkt["dual_min"].mean(),
+                )
+                self.log(
+                    f"{namespace}/teacher_forced_qp_complementarity",
                     kkt["complementarity"].mean(),
                 )
 
-        return output_dict
+        return super().validation_step(batch, batch_idx, namespace)
 
     def test_step(self, *args: Any, **kwargs: Any) -> STEP_OUTPUT:
         return self.validation_step(*args, **kwargs, namespace="test")  # type: ignore

@@ -752,6 +752,28 @@ class LatentWorldModel(BasePytorchAlgo):
         xs_pred = torch.cat(xs_pred_ls, 1)
         xs = torch.cat(xs_ls, 1)
 
+        if xs_pred.shape[0] > 1:
+            pred_motion = (xs_pred[1:] - xs_pred[:-1]).flatten(2)
+            gt_motion = (xs[1:] - xs[:-1]).flatten(2)
+            pred_frame_delta_l1 = pred_motion.abs().mean()
+            gt_frame_delta_l1 = gt_motion.abs().mean()
+            pred_frame_delta_l2 = pred_motion.norm(dim=-1).mean()
+            gt_frame_delta_l2 = gt_motion.norm(dim=-1).mean()
+            self.log_dict(
+                {
+                    f"{namespace}/pred_frame_delta_l1": pred_frame_delta_l1,
+                    f"{namespace}/gt_frame_delta_l1": gt_frame_delta_l1,
+                    f"{namespace}/pred_frame_delta_l2": pred_frame_delta_l2,
+                    f"{namespace}/gt_frame_delta_l2": gt_frame_delta_l2,
+                    f"{namespace}/pred_to_gt_frame_delta_l1": pred_frame_delta_l1
+                    / gt_frame_delta_l1.clamp_min(1e-8),
+                    f"{namespace}/pred_to_gt_frame_delta_l2": pred_frame_delta_l2
+                    / gt_frame_delta_l2.clamp_min(1e-8),
+                },
+                on_step=False,
+                on_epoch=True,
+            )
+
         if self.logger:
             log_video(
                 xs_pred,

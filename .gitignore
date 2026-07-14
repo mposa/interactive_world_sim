@@ -176,3 +176,5 @@ outputs_dp/
 
 lightning_logs/
 optuna_studies/
+
+Miniforge3-Linux-x86_64.sh
