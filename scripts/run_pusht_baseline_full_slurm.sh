@@ -4,24 +4,29 @@
 #SBATCH --error=slurm_logs/%x-%j.err
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
-#SBATCH --cpus-per-task=16
+#SBATCH --cpus-per-task=6
 #SBATCH --gres=gpu:1
+#SBATCH --partition=b200-mig45
 #SBATCH --mem=64G
 #SBATCH --time=72:00:00
 
 set -euo pipefail
 
-cd /home/posa/interactive_world_sim
+cd ~/interactive_world_sim
 mkdir -p slurm_logs
 
 # Adjust this block for the target cluster if it does not use conda directly.
-source /home/posa/miniforge3/etc/profile.d/conda.sh
-conda activate iws
+module load anaconda3
+source "$(conda info --base)/etc/profile.d/conda.sh"
+conda activate $HOME/envs/iws310
+
+hostname
+nvidia-smi || true
 
 export TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1
 export PYTHONUNBUFFERED=1
 
-python main.py \
+python ~/interactive_world_sim/main.py \
   +name=pusht_baseline_stage2_full \
   dataset=real_aloha_dataset \
   algorithm=latent_world_model \
