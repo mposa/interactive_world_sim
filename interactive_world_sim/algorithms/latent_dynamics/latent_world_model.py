@@ -112,11 +112,12 @@ class LatentWorldModel(BasePytorchAlgo):
             cfg_cp = self.cfg.copy()
             load_ae_dir = os.path.dirname(os.path.dirname(self.load_ae))
             cfg_path = f"{load_ae_dir}/.hydra/config.yaml"
-            cfg_cp = OmegaConf.load(cfg_path)
+            if os.path.exists(cfg_path):
+                cfg_cp = OmegaConf.load(cfg_path).algorithm
             cfg_cp.load_ae = None
             diffae = LatentWorldModel.load_from_checkpoint(
                 self.load_ae,
-                cfg=cfg_cp.algorithm,
+                cfg=cfg_cp,
                 map_location=self.device,
                 weights_only=False,
             )
